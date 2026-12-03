@@ -1,0 +1,154 @@
+#!jinja2
+
+#----------------------------------------------------------------------------------------------------------
+#                                               ROSE COMMANDS
+#----------------------------------------------------------------------------------------------------------
+{% set TASK_HOOK_NORMAL_COMMAND = "rose suite-hook" %}
+{% set TASK_HOOK_EXCEPTION_COMMAND = "rose suite-hook --mail" %}
+{% set TASK_HOOK_MAIL_COMMAND = "rose suite-hook --mail" %}
+{% set TASK_RUN_COMMAND = 'rose task-run --verbose' %}
+
+#----------------------------------------------------------------------------------------------------------
+#                                               ROSE COMMANDS
+#----------------------------------------------------------------------------------------------------------
+# site dependent - nci
+{% set CLASS_SERIAL = "express" %}
+{% set CLASS_SHARED = "express" %}
+{% set HPC_METHOD = "pbs" %}
+{% set LINUX_HOST = XC_HPC_HOST %}
+{% set LOCAL_METHOD = "background" %}
+{% set XC_HPC_HOST = XC_HPC_HOST | default("$(rose host-select 'gadi.nci.org.au')") %}
+
+[cylc]
+    UTC mode = True
+    [[event hooks]]
+        timeout handler = rose suite-hook --mail --shutdown
+        timeout = P1D                       # 1 day.
+
+[scheduling]
+    initial cycle point = {{ START_CYCLE }}
+    final cycle point   = {{ END_CYCLE }}
+    max active cycle points = 2
+    cycling mode = gregorian
+
+    [[dependencies]]
+    
+        [[[ R1 ]]]
+            graph = """
+                    list => stage => get => extract => housekeep
+                    """
+
+        # on the 1st of every month
+        [[[ 01T00 ]]]
+            graph = """
+                    list => stage => get => extract => housekeep
+                    """
+
+[runtime]
+    [[root]]
+        initial scripting = """
+            export CYLC_VERSION={{CYLC_VERSION}}
+            export ROSE_VERSION={{ROSE_VERSION}}
+        """
+        environment scripting = "eval $(rose task-env)"
+        command scripting = "{{TASK_RUN_COMMAND}} ${TASK_RUN_EXTRA_OPTS:-}"
+        [[[event hooks]]]
+            succeeded handler          = "{{TASK_HOOK_NORMAL_COMMAND}}"
+            failed handler             = "{{TASK_HOOK_EXCEPTION_COMMAND}}"
+            submission failed handler  = "{{TASK_HOOK_EXCEPTION_COMMAND}}"
+            submission timeout handler = "{{TASK_HOOK_EXCEPTION_COMMAND}}"
+            execution timeout handler  = "{{TASK_HOOK_EXCEPTION_COMMAND}}"
+            execution timeout = PT3H
+            submission timeout = P1D
+        [[[job]]]
+            batch system = {{ HPC_METHOD }}
+            submission retry delays = 10*PT30S, PT10M, PT1H
+            execution retry delays = 4*PT10M, 4*PT1H
+        [[[remote]]]
+            host = {{ XC_HPC_HOST }}
+        [[[directives]]]
+            -S = /bin/bash
+            -W umask = 0022
+            -P = {{ COMPUTE_PROJECT }}
+            -l storage = scratch/{{PROJECT}}+gdata/{{PROJECT}}+gdata/access+gdata/du7+scratch/hd50+gdata/hd50+scratch/tp28+gdata/tp28+gdata/hr22+gdata/vx53
+
+    [[HPC_LOCAL]]
+        [[[job submission]]]
+            method = {{ LOCAL_METHOD }}
+        [[[remote]]]
+            host = localhost
+
+    [[HPC_XC40]]
+        [[[job]]]
+            batch system = {{ HPC_METHOD }}
+        [[[directives]]]
+            -q = {{ CLASS_SHARED }}
+            -P = {{ COMPUTE_PROJECT }}
+            -l storage = scratch/{{PROJECT}}+gdata/{{PROJECT}}+gdata/access+gdata/du7+scratch/hd50+gdata/hd50+gdata/hr22+gdata/vx53+massdata/hd50+massdata/tp28
+            -l mem = 5G
+            -l ncpus = 1
+
+    [[list]]
+        title = "Generate a text file containing the list files to be retrieved"
+        inherit = HPC_XC40
+        pre-script = """
+                     module use /g/data/access/ngm/modules
+                     module load analysis3/21.10
+        """
+        command scripting = $CYLC_SUITE_RUN_DIR/bin/find_barra2_on_tape.sh 
+        [[[environment]]]
+            MODEL = {{ MODEL }}
+            CYCLE = $(rose date -c --print-format='%Y%m')
+            CONFIG = $CYLC_SUITE_RUN_DIR/etc/{{ CONFIG_BASENAME }}
+            OUTFILE = $ROSE_DATAC/file.list
+        [[[directives]]]
+            -q = copyq
+            -l mem = 100MB
+            -l walltime = 00:05:00
+    
+    [[stage]]
+        title = "Stage the files listed in file.list"
+        inherit = HPC_XC40
+        command scripting = $CYLC_SUITE_RUN_DIR/bin/stage.sh
+        [[[environment]]]
+            FILELIST = $ROSE_DATAC/file.list.monthly
+            PROJECT = {{ PROJECT }}
+        [[[directives]]]
+            -q = copyq
+            -l mem = 1G
+            -l walltime = 00:10:00
+
+    [[get]]
+        title = "Retrieve the data from tape"
+        inherit = HPC_XC40
+        command scripting = $CYLC_SUITE_RUN_DIR/bin/get.sh
+        [[[job]]]
+            execution retry delays = 1*PT1H, 2*PT4H, 9*PT8H
+        [[[environment]]]
+            PROJECT = {{ PROJECT }}
+            FILELIST = $ROSE_DATAC/file.list
+            OUTDIR = ${ROSE_DATAC}
+            DO_CHECK = true
+        [[[directives]]]
+            -q = copyq
+            -l mem = 30G
+            -l walltime = 03:00:00
+
+    [[extract]]
+        title = "Extract only the relevant variables"
+        inherit = HPC_XC40
+        command scripting = $CYLC_SUITE_RUN_DIR/bin/extract.sh
+        [[[environment]]]
+            FILELIST = $ROSE_DATAC/file.list
+            CONFIG = $CYLC_SUITE_RUN_DIR/etc/{{ CONFIG_BASENAME }}
+            INDIR = ${ROSE_DATAC}
+            OUTDIR = {{ DEST_DIR }}
+        [[[directives]]]
+            -l mem = 50G
+            -l walltime = 03:00:00
+            -P = {{ COMPUTE_PROJECT }}
+
+
+    [[housekeep]]
+        inherit = HPC_LOCAL
+        command scripting = $CYLC_SUITE_RUN_DIR/bin/housekeep.sh
